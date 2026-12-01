@@ -1,0 +1,119 @@
+name: Runner watchdog
+
+# Every 5 minutes, across every repo the runner App is installed in:
+#   1. a job queued for a gce-* label whose VM is gone (a preempted spot):
+#      a new VM with the same name and label picks it up;
+#   2. a shift-runner-* VM with no queued or running job for its label: deleted;
+#   3. an offline gce runner whose VM is gone: unregistered.
+# Lives here, on GitHub's runners, so it keeps working when our machines don't.
+# This repo is public: anyone reads its runs. The log says how many, never which
+# (no repo, job or VM names), and the commands' own output goes to /dev/null.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: runner-watchdog # two rounds at once would relaunch the same VM twice
+
+env:
+  WORKLOAD_IDENTITY_PROVIDER: projects/41502833652/locations/global/workloadIdentityPools/shift-runner-github/providers/github-actions
+  LAUNCHER: shift-runner-launcher@shift-compute.iam.gserviceaccount.com
+  ZONES: us-east4-a us-east4-b us-east4-c
+  STUCK_AFTER: 180 # seconds a job may wait before its VM is checked
+  IDLE_AFTER: 600 # seconds a VM may live with nothing to run
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.RUNNER_APP_ID }}
+          private-key: ${{ secrets.RUNNER_APP_KEY }}
+          owner: pplanel # every repo the App is installed in
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.LAUNCHER }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          now=$(date +%s)
+          idle=0
+          quiet() { "$@" >/dev/null 2>&1 || { echo failed >> /tmp/count; return 1; }; }
+          age() { echo $(( now - $(date -d "$1" +%s) )); }
+
+          # Live VMs: name -> zone, and creation time.
+          declare -A vm_zone vm_born
+          while read -r name zone born; do
+            [ -n "$name" ] || continue
+            vm_zone[$name]=$zone; vm_born[$name]=$born
+          done < <(gcloud compute instances list --filter="name ~ ^shift-runner- AND status=RUNNING" \
+                     --format="value(name,zone.basename(),creationTimestamp)")
+
+          repos=$(gh api installation/repositories --paginate --jq '.repositories[].full_name')
+
+          for repo in $repos; do
+            for status in queued in_progress; do
+              for run in $(gh api "repos/$repo/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id'); do
+                gh api "repos/$repo/actions/runs/$run/jobs?filter=latest" \
+                  --jq '.jobs[] | select(.status=="queued" or .status=="in_progress")
+                        | [.status, .created_at, (.labels[] | select(startswith("gce-")))] | @tsv' |
+                while IFS=$'\t' read -r jstatus created label; do
+                  name="shift-runner-${label#gce-}"
+                  echo "$name" >> /tmp/wanted
+                  [ "$jstatus" = queued ] && [ "$(age "$created")" -gt "$STUCK_AFTER" ] || continue
+                  [ -z "${vm_zone[$name]:-}" ] || continue
+
+                  # 1. Stuck: its VM is gone. Same name and label, a new JIT.
+                  old=$(gh api "repos/$repo/actions/runners" --paginate --jq ".runners[] | select(.name==\"$name\") | .id")
+                  [ -z "$old" ] || quiet gh api -X DELETE "repos/$repo/actions/runners/$old"
+                  jit=$(gh api -X POST "repos/$repo/actions/runners/generate-jitconfig" \
+                    -f name="$name" -F runner_group_id=1 -f work_folder=_work \
+                    -f "labels[]=self-hosted" -f "labels[]=$label" --jq .encoded_jit_config 2>/dev/null)
+                  template=$(gcloud compute instance-templates list --filter="name ~ ^shift-runner-spot-" \
+                    --sort-by=~creationTimestamp --limit=1 --format="value(selfLink)")
+                  for zone in $ZONES; do
+                    if gcloud compute instances create "$name" --zone "$zone" --source-instance-template "$template" >/dev/null 2>&1; then
+                      quiet gcloud compute instances add-metadata "$name" --zone "$zone" --metadata "jit-config=$jit"
+                      echo relaunched >> /tmp/count
+                      break
+                    fi
+                  done
+                done
+              done
+            done
+          done
+          touch /tmp/wanted
+
+          # 2. Idle: alive long enough, and no job needs it.
+          for name in "${!vm_zone[@]}"; do
+            grep -qx "$name" /tmp/wanted && continue
+            [ "$(age "${vm_born[$name]}")" -gt "$IDLE_AFTER" ] || continue
+            quiet gcloud compute instances delete "$name" --zone "${vm_zone[$name]}" --quiet --async && idle=$((idle+1))
+          done
+
+          # 3. Ghosts: offline gce runners whose VM is gone.
+          for repo in $repos; do
+            gh api "repos/$repo/actions/runners" --paginate \
+              --jq '.runners[] | select(.status=="offline" and (.name|startswith("shift-runner-"))) | "\(.id) \(.name)"' |
+            while read -r id name; do
+              [ -z "${vm_zone[$name]:-}" ] || continue
+              quiet gh api -X DELETE "repos/$repo/actions/runners/$id" && echo ghost >> /tmp/count
+            done
+          done
+
+          touch /tmp/count
+          relaunched=$(grep -c relaunched /tmp/count); ghosts=$(grep -c ghost /tmp/count); failed=$(grep -c failed /tmp/count)
+          echo "VMs up: ${#vm_zone[@]} | relaunched: $relaunched | idle deleted: $idle | ghosts removed: $ghosts | failed calls: $failed" |
+            tee -a "$GITHUB_STEP_SUMMARY"
