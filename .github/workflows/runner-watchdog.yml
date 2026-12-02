@@ -1,6 +1,6 @@
 name: Runner watchdog
 
-# Every 5 minutes, across every repo the runner App is installed in:
+# Every 10 minutes, across every repo the runner App is installed in:
 #   1. a job queued for a gce-* label whose VM is gone (a preempted spot):
 #      a new VM with the same name and label picks it up;
 #   2. a shift-runner-* VM with no queued or running job for its label: deleted;
@@ -10,7 +10,7 @@ name: Runner watchdog
 # (no repo, job or VM names), and the commands' own output goes to /dev/null.
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 concurrency:
