@@ -114,6 +114,6 @@ jobs:
           done
 
           touch /tmp/count
-          relaunched=$(grep -c relaunched /tmp/count); ghosts=$(grep -c ghost /tmp/count); failed=$(grep -c failed /tmp/count)
+          relaunched=$(grep -c relaunched /tmp/count || true); ghosts=$(grep -c ghost /tmp/count || true); failed=$(grep -c failed /tmp/count || true)
           echo "VMs up: ${#vm_zone[@]} | relaunched: $relaunched | idle deleted: $idle | ghosts removed: $ghosts | failed calls: $failed" |
             tee -a "$GITHUB_STEP_SUMMARY"
