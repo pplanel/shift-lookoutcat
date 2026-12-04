@@ -108,7 +108,7 @@ jobs:
           for name in "${!vm_zone[@]}"; do
             grep -qx "$name" /tmp/wanted && continue
             [ "$(age "${vm_born[$name]}")" -gt "$IDLE_AFTER" ] || continue
-            quiet gcloud compute instances delete "$name" --zone "${vm_zone[$name]}" --quiet --async && idle=$((idle+1))
+            quiet gcloud compute instances delete "$name" --zone "${vm_zone[$name]}" --quiet && idle=$((idle+1))
           done
 
           # 3. Ghosts: offline gce runners whose VM is gone.
