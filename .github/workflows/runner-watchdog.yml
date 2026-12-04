@@ -81,15 +81,23 @@ jobs:
                   jit=$(gh api -X POST "repos/$repo/actions/runners/generate-jitconfig" \
                     -f name="$name" -F runner_group_id=1 -f work_folder=_work \
                     -f "labels[]=self-hosted" -f "labels[]=$label" --jq .encoded_jit_config 2>/dev/null)
-                  template=$(gcloud compute instance-templates list --filter="name ~ ^shift-runner-spot-" \
-                    --sort-by=~creationTimestamp --limit=1 --format="value(selfLink)")
-                  for zone in $ZONES; do
-                    if gcloud compute instances create "$name" --zone "$zone" --source-instance-template "$template" >/dev/null 2>&1; then
-                      quiet gcloud compute instances add-metadata "$name" --zone "$zone" --metadata "jit-config=$jit"
-                      echo relaunched >> /tmp/count
-                      break
-                    fi
+                  # Spot in each zone first, then standard, as runner-launch.yml does.
+                  # A create that fails everywhere (no capacity, a quota) counts as
+                  # failed: before, it vanished and the job sat queued with "failed: 0".
+                  created=
+                  for kind in spot standard; do
+                    template=$(gcloud compute instance-templates list --filter="name ~ ^shift-runner-$kind-" \
+                      --sort-by=~creationTimestamp --limit=1 --format="value(selfLink)")
+                    for zone in $ZONES; do
+                      if gcloud compute instances create "$name" --zone "$zone" --source-instance-template "$template" >/dev/null 2>&1; then
+                        quiet gcloud compute instances add-metadata "$name" --zone "$zone" --metadata "jit-config=$jit"
+                        echo relaunched >> /tmp/count
+                        created=1
+                        break 2
+                      fi
+                    done
                   done
+                  [ -n "$created" ] || echo failed >> /tmp/count
                 done
               done
             done
