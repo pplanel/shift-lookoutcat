@@ -3,8 +3,11 @@ name: Runner watchdog
 # Every 10 minutes, across every repo the runner App is installed in:
 #   1. a job queued for a gce-* label whose VM is gone (a preempted spot):
 #      a new VM with the same name and label picks it up;
-#   2. a shift-runner-* VM with no queued or running job for its label: deleted;
-#   3. an offline gce runner whose VM is gone: unregistered.
+#   2. a shift-runner-* VM with no queued or running job for its label: deleted.
+# It never unregisters a runner on its own: a runner registered a moment ago is
+# offline and has no VM in this round's list yet, so a sweep of "offline runners
+# without a VM" deleted live registrations (shift-compute CI, 05/12). An ephemeral
+# runner that never connects is removed by GitHub after a day.
 # Lives here, on GitHub's runners, so it keeps working when our machines don't.
 # This repo is public: anyone reads its runs. The log says how many, never which
 # (no repo, job or VM names), and the commands' own output goes to /dev/null.
@@ -111,17 +114,7 @@ jobs:
             quiet gcloud compute instances delete "$name" --zone "${vm_zone[$name]}" --quiet && idle=$((idle+1))
           done
 
-          # 3. Ghosts: offline gce runners whose VM is gone.
-          for repo in $repos; do
-            gh api "repos/$repo/actions/runners" --paginate \
-              --jq '.runners[] | select(.status=="offline" and (.name|startswith("shift-runner-"))) | "\(.id) \(.name)"' |
-            while read -r id name; do
-              [ -z "${vm_zone[$name]:-}" ] || continue
-              quiet gh api -X DELETE "repos/$repo/actions/runners/$id" && echo ghost >> /tmp/count
-            done
-          done
-
           touch /tmp/count
-          relaunched=$(grep -c relaunched /tmp/count || true); ghosts=$(grep -c ghost /tmp/count || true); failed=$(grep -c failed /tmp/count || true)
-          echo "VMs up: ${#vm_zone[@]} | relaunched: $relaunched | idle deleted: $idle | ghosts removed: $ghosts | failed calls: $failed" |
+          relaunched=$(grep -c relaunched /tmp/count || true); failed=$(grep -c failed /tmp/count || true)
+          echo "VMs up: ${#vm_zone[@]} | relaunched: $relaunched | idle deleted: $idle | failed calls: $failed" |
             tee -a "$GITHUB_STEP_SUMMARY"
