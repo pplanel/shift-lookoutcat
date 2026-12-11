@@ -73,6 +73,7 @@ jobs:
                   --jq '.jobs[] | select(.status=="queued" or .status=="in_progress")
                         | [.status, .created_at, (.labels[] | select(startswith("gce-")))] | @tsv' |
                 while IFS=$'\t' read -r jstatus created label; do
+                  [ -n "$label" ] || continue
                   name="shift-runner-${label#gce-}"
                   echo "$name" >> /tmp/wanted
                   [ "$jstatus" = queued ] && [ "$(age "$created")" -gt "$STUCK_AFTER" ] || continue
